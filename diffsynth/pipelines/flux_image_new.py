@@ -458,6 +458,7 @@ class FluxImagePipeline(BasePipeline):
         multidiffusion_scales=(),
         # Kontext
         kontext_images: Union[list[Image.Image], Image.Image] = None,
+        kontext_scale: Union[float, list[float]] = 1.0,
         # ControlNet
         controlnet_inputs: list[ControlNetInput] = None,
         # IP-Adapter
@@ -512,6 +513,7 @@ class FluxImagePipeline(BasePipeline):
             "sigma_shift": sigma_shift, "num_inference_steps": num_inference_steps,
             "multidiffusion_prompts": multidiffusion_prompts, "multidiffusion_masks": multidiffusion_masks, "multidiffusion_scales": multidiffusion_scales,
             "kontext_images": kontext_images,
+            "kontext_scale": kontext_scale,
             "controlnet_inputs": controlnet_inputs,
             "ipadapter_images": ipadapter_images, "ipadapter_scale": ipadapter_scale,
             "eligen_entity_prompts": eligen_entity_prompts, "eligen_entity_masks": eligen_entity_masks, "eligen_enable_on_negative": eligen_enable_on_negative, "eligen_enable_inpaint": eligen_enable_inpaint,
@@ -638,17 +640,33 @@ class FluxImageUnit_EmbeddedGuidanceEmbedder(PipelineUnit):
 
 class FluxImageUnit_Kontext(PipelineUnit):
     def __init__(self):
-        super().__init__(input_params=("kontext_images", "tiled", "tile_size", "tile_stride"))
+        super().__init__(input_params=("kontext_images", "tiled", "tile_size", "tile_stride", "kontext_scale"))
 
-    def process(self, pipe: FluxImagePipeline, kontext_images, tiled, tile_size, tile_stride):
+    def process(self, pipe: FluxImagePipeline, kontext_images, tiled, tile_size, tile_stride, kontext_scale):
         if kontext_images is None:
             return {}
         if not isinstance(kontext_images, list):
             kontext_images = [kontext_images]
             
+        if isinstance(kontext_scale, (int, float)):
+            kontext_scales = [float(kontext_scale)] * len(kontext_images)
+        elif isinstance(kontext_scale, list):
+            kontext_scales = [float(x) for x in kontext_scale]
+            if len(kontext_scales) < len(kontext_images):
+                kontext_scales += [kontext_scales[-1]] * (len(kontext_images) - len(kontext_scales))
+        elif kontext_scale is None:
+            kontext_scales = [1.0] * len(kontext_images)
+        else:
+            raise ValueError(f"Invalid kontext_scale: {kontext_scale}")
+            
         kontext_latents = []
         kontext_image_ids = []
+        kontext_lens = []
         for kontext_image in kontext_images:
+            # 保证参考图尺寸为 16 的倍数，避免 VAE 输出奇数特征图
+            h2, w2 = pipe.check_resize_height_width(kontext_image.height, kontext_image.width)
+            if (h2, w2) != (kontext_image.height, kontext_image.width):
+                kontext_image = kontext_image.resize((w2, h2), resample=Image.BICUBIC)
             kontext_image = pipe.preprocess_image(kontext_image)
             kontext_latent = pipe.vae_encoder(kontext_image, tiled=tiled, tile_size=tile_size, tile_stride=tile_stride)
             image_ids = pipe.dit.prepare_image_ids(kontext_latent)
@@ -656,9 +674,10 @@ class FluxImageUnit_Kontext(PipelineUnit):
             kontext_image_ids.append(image_ids)
             kontext_latent = pipe.dit.patchify(kontext_latent)
             kontext_latents.append(kontext_latent)
+            kontext_lens.append(kontext_latent.shape[1])
         kontext_latents = torch.concat(kontext_latents, dim=1)
         kontext_image_ids = torch.concat(kontext_image_ids, dim=-2)
-        return {"kontext_latents": kontext_latents, "kontext_image_ids": kontext_image_ids}
+        return {"kontext_latents": kontext_latents, "kontext_image_ids": kontext_image_ids, "kontext_lens": kontext_lens, "kontext_scales": kontext_scales}
 
 
 
@@ -1118,6 +1137,8 @@ def model_fn_flux_image(
     image_ids=None,
     kontext_latents=None,
     kontext_image_ids=None,
+    kontext_lens=None,
+    kontext_scales=None,
     controlnet_inputs=None,
     controlnet_conditionings=None,
     tiled=False,
@@ -1238,6 +1259,28 @@ def model_fn_flux_image(
         prompt_emb = dit.context_embedder(prompt_emb)
         image_rotary_emb = dit.pos_embedder(torch.cat((text_ids, image_ids), dim=1))
         attention_mask = None
+
+    # Kontext scale
+    if kontext_latents is not None and kontext_scales is not None:
+        if any(s != 1.0 for s in kontext_scales):
+            target_len = hidden_states.shape[1] - kontext_latents.shape[1]
+            image_total_len = hidden_states.shape[1]
+            prompt_len = prompt_emb.shape[1]
+            total_len = image_total_len + prompt_len
+            attention_mask = torch.zeros(1, 1, total_len, total_len, device=hidden_states.device, dtype=hidden_states.dtype)
+            
+            # In the concatenated sequence [prompt, target, ref1, ref2, ...]:
+            # Queries from the target image are in this slice
+            q_target_slice = slice(prompt_len, prompt_len + target_len)
+
+            # Keys from the reference images start after the target image
+            current_pos = prompt_len + target_len
+            for ref_len, scale in zip(kontext_lens, kontext_scales):
+                if scale != 1.0:
+                    log_s = torch.log(torch.tensor(scale, device=hidden_states.device, dtype=hidden_states.dtype).clamp(min=1e-6))
+                    # Apply bias to queries from target image that look at the current reference image
+                    attention_mask[..., q_target_slice, current_pos : current_pos + ref_len] = log_s
+                current_pos += ref_len
 
     # TeaCache
     if tea_cache is not None:

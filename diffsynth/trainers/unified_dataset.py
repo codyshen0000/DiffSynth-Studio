@@ -1,6 +1,7 @@
 import torch, torchvision, imageio, os, json, pandas
 import imageio.v3 as iio
 from PIL import Image
+import random
 
 
 
@@ -105,6 +106,37 @@ class ImageCropAndResize(DataProcessingOperator):
     def __call__(self, data: Image.Image):
         image = self.crop_and_resize(data, *self.get_height_width(data))
         return image
+
+
+
+class ImageAugment(DataProcessingOperator):
+    def __init__(self, angles=(45, -45), hflip=True, vflip=True, prob=1.0):
+        self.angles = angles  # +为逆时针, -为顺时针
+        self.hflip = hflip
+        self.vflip = vflip
+        self.prob = prob
+
+    def _augment_one(self, img: Image.Image):
+        if random.random() > self.prob:
+            return img
+        ops = []
+        if self.hflip:
+            ops.append(torchvision.transforms.functional.hflip)
+        if self.vflip:
+            ops.append(torchvision.transforms.functional.vflip)
+        for a in self.angles:
+            ops.append(lambda im, angle=a: torchvision.transforms.functional.rotate(
+                im, angle,
+                interpolation=torchvision.transforms.InterpolationMode.BILINEAR,
+                expand=False  # 保持尺寸不变
+            ))
+        op = random.choice(ops) if ops else (lambda x: x)
+        return op(img)
+
+    def __call__(self, data):
+        if isinstance(data, list):
+            return [self._augment_one(i) for i in data]
+        return self._augment_one(data)
 
 
 

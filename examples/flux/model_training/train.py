@@ -3,7 +3,9 @@ from diffsynth import load_state_dict
 from diffsynth.pipelines.flux_image_new import FluxImagePipeline, ModelConfig, ControlNetInput
 from diffsynth.trainers.utils import DiffusionTrainingModule, ModelLogger, launch_training_task, flux_parser
 from diffsynth.models.lora import FluxLoRAConverter
-from diffsynth.trainers.unified_dataset import UnifiedDataset
+from diffsynth.trainers.unified_dataset import UnifiedDataset, ImageAugment
+import random
+import torchvision
 os.environ["TOKENIZERS_PARALLELISM"] = "false"
 
 
@@ -98,7 +100,17 @@ if __name__ == "__main__":
             width=args.width,
             height_division_factor=16,
             width_division_factor=16,
-        )
+        ),
+        # special_operator_map={
+        #     "kontext_images": UnifiedDataset.default_image_operator(
+        #         base_path=args.dataset_base_path,
+        #         max_pixels=args.max_pixels,
+        #         height=args.height,
+        #         width=args.width,
+        #         height_division_factor=16,
+        #         width_division_factor=16,
+        #     ) >> ImageAugment(angles=(45, -45), hflip=True, vflip=True, prob=0.5)
+        # }
     )
     model = FluxTrainingModule(
         model_paths=args.model_paths,

@@ -384,6 +384,7 @@ class QwenImagePipeline(BasePipeline):
         edit_image: Image.Image = None,
         edit_image_auto_resize: bool = True,
         edit_rope_interpolation: bool = False,
+        edit_reference_scale: Union[float, list[float]] = 1.0,
         # In-context control
         context_image: Image.Image = None,
         # FP8
@@ -418,6 +419,7 @@ class QwenImagePipeline(BasePipeline):
             "eligen_entity_prompts": eligen_entity_prompts, "eligen_entity_masks": eligen_entity_masks, "eligen_enable_on_negative": eligen_enable_on_negative,
             "edit_image": edit_image, "edit_image_auto_resize": edit_image_auto_resize, "edit_rope_interpolation": edit_rope_interpolation, 
             "context_image": context_image,
+            "edit_reference_scale": edit_reference_scale,
         }
         for unit in self.units:
             inputs_shared, inputs_posi, inputs_nega = self.unit_runner(unit, self, inputs_shared, inputs_posi, inputs_nega)
@@ -793,6 +795,7 @@ def model_fn_qwen_image(
     use_gradient_checkpointing=False,
     use_gradient_checkpointing_offload=False,
     edit_rope_interpolation=False,
+    edit_reference_scale=None,
     **kwargs
 ):
     img_shapes = [(latents.shape[0], latents.shape[2]//2, latents.shape[3]//2)]
@@ -801,15 +804,19 @@ def model_fn_qwen_image(
     
     image = rearrange(latents, "B C (H P) (W Q) -> B (H W) (C P Q)", H=height//16, W=width//16, P=2, Q=2)
     image_seq_len = image.shape[1]
+    context_seq_len = 0
+    edit_seq_lens = None
 
     if context_latents is not None:
         img_shapes += [(context_latents.shape[0], context_latents.shape[2]//2, context_latents.shape[3]//2)]
         context_image = rearrange(context_latents, "B C (H P) (W Q) -> B (H W) (C P Q)", H=context_latents.shape[2]//2, W=context_latents.shape[3]//2, P=2, Q=2)
+        context_seq_len = context_image.shape[1]
         image = torch.cat([image, context_image], dim=1)
     if edit_latents is not None:
         edit_latents_list = edit_latents if isinstance(edit_latents, list) else [edit_latents]
         img_shapes += [(e.shape[0], e.shape[2]//2, e.shape[3]//2) for e in edit_latents_list]
         edit_image = [rearrange(e, "B C (H P) (W Q) -> B (H W) (C P Q)", H=e.shape[2]//2, W=e.shape[3]//2, P=2, Q=2) for e in edit_latents_list]
+        edit_seq_lens = [e.shape[1] for e in edit_image]
         image = torch.cat([image] + edit_image, dim=1)
 
     image = dit.img_in(image)
@@ -827,6 +834,31 @@ def model_fn_qwen_image(
         else:
             image_rotary_emb = dit.pos_embed(img_shapes, txt_seq_lens, device=latents.device)
         attention_mask = None
+        # Weighted reference for multi-edit images
+        if edit_seq_lens is not None:
+            scales_inp = edit_reference_scale
+            if isinstance(scales_inp, (int, float)):
+                scales = [float(scales_inp)] * len(edit_seq_lens)
+            elif isinstance(scales_inp, list):
+                scales = [float(s) for s in scales_inp]
+                if len(scales) < len(edit_seq_lens):
+                    scales += [scales[-1]] * (len(edit_seq_lens) - len(scales))
+                else:
+                    scales = scales[:len(edit_seq_lens)]
+            else:
+                scales = None
+            if scales is not None and any(s != 1.0 for s in scales):
+                txt_len = int(prompt_emb_mask.sum(dim=1).max().item())
+                total_img_len = image.shape[1]
+                total_len = txt_len + total_img_len
+                attention_mask = torch.zeros(1, 1, total_len, total_len, device=latents.device, dtype=latents.dtype)
+                q_target_slice = slice(txt_len, txt_len + image_seq_len)
+                current_pos = txt_len + image_seq_len + context_seq_len
+                for ref_len, s in zip(edit_seq_lens, scales):
+                    if s != 1.0:
+                        log_s = torch.log(torch.tensor(s, device=latents.device, dtype=latents.dtype).clamp(min=1e-6))
+                        attention_mask[..., q_target_slice, current_pos: current_pos + ref_len] = log_s
+                    current_pos += ref_len
         
     if blockwise_controlnet_conditioning is not None:
         blockwise_controlnet_conditioning = blockwise_controlnet.preprocess(

@@ -7,6 +7,7 @@ import pandas as pd
 from tqdm import tqdm
 from accelerate import Accelerator
 from accelerate.utils import DistributedDataParallelKwargs
+from ..models.lora import FluxLoRAConverter
 
 
 
@@ -469,6 +470,9 @@ class DiffusionTrainingModule(torch.nn.Module):
             )
             if lora_checkpoint is not None:
                 state_dict = load_state_dict(lora_checkpoint)
+                # 如果是开源命名（lora_unet_.../alpha等），先对齐到 DiffSynth 命名
+                if any(name.startswith("lora_unet_") for name in state_dict.keys()):
+                    state_dict = FluxLoRAConverter.align_to_diffsynth_format(state_dict)
                 state_dict = self.mapping_lora_state_dict(state_dict)
                 load_result = model.load_state_dict(state_dict, strict=False)
                 print(f"LoRA checkpoint loaded: {lora_checkpoint}, total {len(state_dict)} keys")
