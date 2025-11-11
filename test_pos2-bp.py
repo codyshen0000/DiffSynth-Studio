@@ -5,7 +5,7 @@ from diffusers.utils import load_image
 from PIL import Image
 import numpy as np
 from BEN2 import BEN_Base
-# token = "***REMOVED_TOKEN***"
+
 import os
 import argparse
 import re
